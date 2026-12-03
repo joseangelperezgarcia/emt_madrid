@@ -1,9 +1,10 @@
 {
   "domain": "emt_madrid",
   "name": "EMT Madrid",
-  "documentation": "https://github.com/fermartv/EMT-Madrid/",
-  "issue_tracker": "https://github.com/fermartv/EMT-Madrid/issues",
+  "documentation": "https://github.com/joseangelperezgarcia/emt_madrid/",
+  "issue_tracker": "https://github.com/joseangelperezgarcia/emt_madrid/issues",
   "codeowners": ["@FerMartV"],
   "version": "2.1.0",
-  "requirements": ["emt-madrid>=1.1.1"]
+  "requirements": ["emt-madrid>=1.1.1"],
+  "config_flow": true
 }
