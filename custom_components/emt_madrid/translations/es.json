@@ -1,0 +1,48 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Credenciales de MobilityLabs Madrid",
+        "description": "Introduce tus credenciales una sola vez. Ayuda para obtener estos campos en: {docs_url}",
+        "data": {
+          "email": "Email de MobilityLabs Madrid",
+          "password": "Contraseña de MobilityLabs Madrid",
+          "x_client_id": "X Client ID de MobilityLabs Madrid",
+          "passkey": "Passkey de MobilityLabs Madrid"
+        }
+      },
+      "stop": {
+        "title": "Añadir parada",
+        "description": "Introduce el número de parada de 4 dígitos para consultar sus datos.\n\nPuedes buscar el número de tu parada en: {finder_url}",
+        "data": {
+          "stop": "Número de parada"
+        }
+      },
+      "confirm_stop": {
+        "title": "Confirmar parada",
+        "description": "¿Es correcta la parada: {stop_id} - {stop_name} - {stop_address}?",
+        "data": {
+          "confirm_yes": "Sí, esta es la parada",
+          "confirm_no": "No, esta parada no es. Volver a buscar la parada"
+        }
+      },
+      "lines": {
+        "title": "Selecciona las líneas",
+        "description": "Parada {stop_id} · {stop_name}. Marca una o más líneas:",
+        "data": {
+          "lines": "Líneas"
+        }
+      }
+    },
+    "error": {
+      "invalid_stop_digits": "El número de parada debe tener exactamente 4 dígitos numéricos.",
+      "no_lines_found": "No se encontraron líneas disponibles en esta parada.",
+      "no_lines_selected": "Debes seleccionar al menos una línea.",
+      "select_single_confirmation": "Marca exactamente una opción: confirmar la parada o volver a buscarla.",
+      "cannot_connect": "No se pudo consultar la parada con MobilityLabs Madrid. Revisa parada o credenciales."
+    },
+    "abort": {
+      "already_configured": "Esta parada y selección de líneas ya está configurada."
+    }
+  }
+}
