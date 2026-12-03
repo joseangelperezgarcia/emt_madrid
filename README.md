@@ -4,7 +4,7 @@ _Please :star: this repo if you find it useful_
 
 > **Fork notice:** This project is a fork of the original EMT Madrid repository (`fermartv/emt_madrid`), adapted to a UI-driven configuration flow (`ConfigFlow`) and updated sensor naming/formatting for Home Assistant.
 
-[![Add your custom repository to HACS](https://my.home-assistant.io/badges/hacs_repository.svg)](https://my.home-assistant.io/redirect/hacs_repository/?owner=joseangelperezgarcia&repository=emt_madrid&category=integration)
+[![Add your custom repository to HACS](https://my.home-assistant.io/badges/hacs_repository.svg)](https://my.home-assistant.io/redirect/hacs_repository/?owner=TU_USUARIO_GITHUB&repository=emt_madrid&category=integration)
 
 ## What it does and how it works
 
