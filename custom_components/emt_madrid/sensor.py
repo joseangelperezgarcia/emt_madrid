@@ -251,7 +251,8 @@ class BusLineAttributeSensor(SensorEntity):
         self._ctx = ctx
         self._spec = spec
         self._attr_unique_id = f"{ctx.stop_id}_{ctx.line_number}_{spec.key}"
-        self._attr_name = f"{ctx.stop_id} - {ctx.line_number} - {spec.label}"
+        stop_label = ctx.stop.stop_name or f"Parada {ctx.stop_id}"
+        self._attr_name = f"{ctx.stop_id} - {stop_label} - {ctx.line_number} - {spec.label}"
         self._attr_native_unit_of_measurement = spec.unit
         self._attr_state_class = spec.state_class
         self._attr_icon = spec.icon or default_icon
@@ -352,3 +353,126 @@ async def async_setup_platform(
     except Exception as e:
         _LOGGER.error("Error setting up EMT Madrid sensor: %s", e)
         raise
+
+async def _async_setup_entities(
+    hass: HomeAssistant,
+    config: dict[str, Any],
+    add_entities: AddEntitiesCallback,
+) -> None:
+    """Shared setup logic for both YAML platform and ConfigEntry."""
+    email = config[CONF_EMAIL]
+    password = config[CONF_PASSWORD]
+    stop_id = int(config[CONF_STOP_ID])
+    lines = list(config.get(CONF_BUS_LINES) or [])
+    icon = config.get(CONF_ICON, DEFAULT_ICON)
+
+    session = async_get_clientsession(hass)
+
+    emt_client = EMTClient(
+        email=email,
+        password=password,
+        stop_id=stop_id,
+        session=session,
+        lines=lines if lines else None,
+    )
+
+    stop: Stop = await emt_client.get_stop_info()
+
+    if not lines:
+        lines = [line.line_number for line in stop.stop_lines]
+
+    entities: list[BusLineAttributeSensor] = []
+
+    for line_number in lines:
+        line_obj = next(
+            (line for line in stop.stop_lines if line.line_number == line_number),
+            None,
+        )
+        if line_obj is None:
+            _LOGGER.error(
+                "Sensor setup failed. Line %s not serviced at this stop (Stop ID: %s)",
+                line_number,
+                stop_id,
+            )
+            continue
+
+        ctx = StopLineContext(
+            emt_client=emt_client,
+            stop=stop,
+            line=line_obj,
+            stop_id=stop_id,
+            line_number=line_number,
+        )
+
+        for spec in ATTRIBUTE_SPECS:
+            entities.append(BusLineAttributeSensor(ctx=ctx, spec=spec, default_icon=icon))
+
+    add_entities(entities)
+
+from homeassistant import config_entries
+
+
+async def _async_setup_entities(
+    hass: HomeAssistant,
+    config: dict[str, Any],
+    add_entities: AddEntitiesCallback,
+) -> None:
+    """Shared setup logic for both YAML platform and ConfigEntry."""
+    email = config[CONF_EMAIL]
+    password = config[CONF_PASSWORD]
+    stop_id = int(config[CONF_STOP_ID])
+    lines = list(config.get(CONF_BUS_LINES) or [])
+    icon = config.get(CONF_ICON, DEFAULT_ICON)
+
+    session = async_get_clientsession(hass)
+
+    emt_client = EMTClient(
+        email=email,
+        password=password,
+        stop_id=stop_id,
+        session=session,
+        lines=lines if lines else None,
+    )
+
+    stop: Stop = await emt_client.get_stop_info()
+
+    if not lines:
+        lines = [line.line_number for line in stop.stop_lines]
+
+    entities: list[BusLineAttributeSensor] = []
+
+    for line_number in lines:
+        line_obj = next(
+            (line for line in stop.stop_lines if line.line_number == line_number),
+            None,
+        )
+        if line_obj is None:
+            _LOGGER.error(
+                "Sensor setup failed. Line %s not serviced at this stop (Stop ID: %s)",
+                line_number,
+                stop_id,
+            )
+            continue
+
+        ctx = StopLineContext(
+            emt_client=emt_client,
+            stop=stop,
+            line=line_obj,
+            stop_id=stop_id,
+            line_number=line_number,
+        )
+
+        for spec in ATTRIBUTE_SPECS:
+            entities.append(BusLineAttributeSensor(ctx=ctx, spec=spec, default_icon=icon))
+
+    add_entities(entities)
+
+
+async def async_setup_entry(
+    hass: HomeAssistant,
+    entry: config_entries.ConfigEntry,
+    add_entities: AddEntitiesCallback,
+) -> None:
+    """Set up EMT Madrid sensors from a UI config entry."""
+    merged = {**entry.data, **entry.options}
+    await _async_setup_entities(hass, merged, add_entities)
