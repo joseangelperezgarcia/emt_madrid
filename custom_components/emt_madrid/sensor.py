@@ -1,38 +1,50 @@
 """Support for EMT Madrid (Empresa Municipal de Transportes de Madrid) to get next departures."""
+from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import timedelta
 import logging
 from typing import Any
 
 import voluptuous as vol
 
-from homeassistant.components.sensor import PLATFORM_SCHEMA, SensorEntity, SensorStateClass
-from homeassistant.const import (
-    CONF_EMAIL,
-    CONF_ICON,
-    CONF_PASSWORD,
-    UnitOfLength,
-    UnitOfTime,
+from homeassistant.components.sensor import (
+    PLATFORM_SCHEMA,
+    SensorEntity,
+    SensorStateClass,
 )
+from homeassistant.const import CONF_EMAIL, CONF_ICON, CONF_PASSWORD, UnitOfTime
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 import homeassistant.helpers.config_validation as cv
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.typing import ConfigType, DiscoveryInfoType
+from homeassistant.helpers.update_coordinator import (
+    CoordinatorEntity,
+    DataUpdateCoordinator,
+    UpdateFailed,
+)
 
 from emt_madrid import EMTClient, Line, Stop
 
 _LOGGER = logging.getLogger(__name__)
 
 DOMAIN = "emt_madrid"
-
 CONF_STOP_ID = "stop"
 CONF_BUS_LINES = "lines"
+CONF_X_CLIENT_ID = "x_client_id"
+CONF_PASSKEY = "passkey"
 DEFAULT_ICON = "mdi:bus"
 UNAVAILABLE_TEXT = "Línea fuera de horario"
 
+# ⏱️ Intervalo de refresco: 60 segundos
+SCAN_INTERVAL = timedelta(seconds=60)
 
+
+# --------------------------------------------------------------------------- #
+# Helpers de formato
+# --------------------------------------------------------------------------- #
 def _format_estimate_min_sec(seconds: Any) -> str:
     """Convert seconds to 'X min Y s' or fallback text."""
     if seconds is None:
@@ -46,23 +58,55 @@ def _format_estimate_min_sec(seconds: Any) -> str:
     return f"{total // 60} min {total % 60} s"
 
 
-def _format_meters(value: Any) -> float | None:
-    """Return numeric distance in meters or None."""
-    if value is None:
-        return None
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        return None
+# --------------------------------------------------------------------------- #
+# Datos compartidos por parada
+# --------------------------------------------------------------------------- #
+@dataclass
+class StopData:
+    """Resultado de una refrescada de la parada, compartido por todos sus sensores."""
+    stop: Stop
+    lines: dict[str, Line]  # line_number -> Line
+
+
+class EMTCoordinator(DataUpdateCoordinator[StopData]):
+    """Un único coordinador por parada: hace 1 llamada a la API cada SCAN_INTERVAL."""
+
+    def __init__(
+        self,
+        hass: HomeAssistant,
+        emt_client: EMTClient,
+        stop_id: int,
+        line_numbers: list[str],
+    ) -> None:
+        super().__init__(
+            hass,
+            _LOGGER,
+            name=f"EMT Madrid stop {stop_id}",
+            update_interval=SCAN_INTERVAL,
+        )
+        self.emt_client = emt_client
+        self.stop_id = stop_id
+        self.line_numbers = line_numbers
+
+    async def _async_update_data(self) -> StopData:
+        try:
+            stop: Stop = await self.emt_client.get_arrivals()
+        except Exception as err:  # noqa: BLE001
+            raise UpdateFailed(f"Error al consultar EMT (parada {self.stop_id}): {err}") from err
+
+        wanted = set(self.line_numbers)
+        lines: dict[str, Line] = {
+            line.line_number: line
+            for line in stop.stop_lines
+            if line.line_number in wanted
+        }
+        return StopData(stop=stop, lines=lines)
 
 
 @dataclass
 class StopLineContext:
-    """Shared state holder for one stop and one line across all attribute sensors."""
-
-    emt_client: EMTClient
-    stop: Stop
-    line: Line
+    """Estado compartido (parada, línea) para los sensores de esa línea."""
+    coordinator: EMTCoordinator
     stop_id: int
     line_number: str
 
@@ -71,15 +115,27 @@ class StopLineContext:
         return f"stop_{self.stop_id}_line_{self.line_number}"
 
     @property
+    def stop(self) -> Stop | None:
+        return self.coordinator.data.stop if self.coordinator.data else None
+
+    @property
+    def line(self) -> Line | None:
+        if not self.coordinator.data:
+            return None
+        return self.coordinator.data.lines.get(self.line_number)
+
+    @property
     def device_name(self) -> str:
-        stop_label = self.stop.stop_name or f"Parada {self.stop_id}"
+        stop = self.stop
+        stop_label = (stop.stop_name if stop and stop.stop_name else None) or f"Parada {self.stop_id}"
         return f"Parada {self.stop_id} · Línea {self.line_number} ({stop_label})"
 
     @property
     def active_arrival(self) -> Any:
-        if not self.stop.bus_arrivals:
+        stop = self.stop
+        if not stop or not getattr(stop, "bus_arrivals", None):
             return None
-        for arrival in self.stop.bus_arrivals:
+        for arrival in stop.bus_arrivals:
             if arrival.line == self.line_number:
                 return arrival
         return None
@@ -87,7 +143,7 @@ class StopLineContext:
     @property
     def bus_lat_lon(self) -> tuple[float, float] | None:
         arr = self.active_arrival
-        if arr and arr.coordinates and len(arr.coordinates) >= 2:
+        if arr and getattr(arr, "coordinates", None) and len(arr.coordinates) >= 2:
             lon_raw, lat_raw = arr.coordinates[0], arr.coordinates[1]
             if lat_raw is not None and lon_raw is not None:
                 try:
@@ -96,19 +152,13 @@ class StopLineContext:
                     return None
         return None
 
-    async def async_refresh(self) -> None:
-        """Refresh stop arrivals and update the line reference."""
-        self.stop = await self.emt_client.get_arrivals()
-        for line in self.stop.stop_lines:
-            if line.line_number == self.line_number:
-                self.line = line
-                break
 
-
+# --------------------------------------------------------------------------- #
+# Especificación de sensores
+# --------------------------------------------------------------------------- #
 @dataclass(frozen=True)
 class BusAttributeSpec:
-    """Definition of one sensor inside a (stop, line) device."""
-
+    """Definición de un sensor dentro del dispositivo (parada, línea)."""
     key: str
     label: str
     extractor: Any
@@ -125,31 +175,17 @@ def _get_coordinates(ctx: StopLineContext) -> str:
     return UNAVAILABLE_TEXT
 
 
-def _get_bus_id(ctx: StopLineContext) -> Any:
-    arr = ctx.active_arrival
-    return arr.bus_id if arr and arr.bus_id is not None else UNAVAILABLE_TEXT
-
-
-def _get_bus_distance(ctx: StopLineContext) -> float | None:
-    arr = ctx.active_arrival
-    return _format_meters(arr.distance_bus) if arr else None
-
-
 def _get_bus_estimate(ctx: StopLineContext) -> str:
     arr = ctx.active_arrival
     return _format_estimate_min_sec(arr.estimate_arrive_sec) if arr else UNAVAILABLE_TEXT
 
 
-def _get_line_distance(ctx: StopLineContext) -> float | None:
-    raw = getattr(ctx.line, "distance", None)
-    return _format_meters(raw)
-
-
+# ✅ Eliminados: origin, bus_distance, distance, bus_id, stop_id, stop_name, stop_address
 ATTRIBUTE_SPECS: tuple[BusAttributeSpec, ...] = (
     BusAttributeSpec(
         key="arrival_minutes",
         label="Llegada estimada",
-        extractor=lambda ctx: min(ctx.line.arrival, 45) if ctx.line.arrival is not None else None,
+        extractor=lambda ctx: min(ctx.line.arrival, 45) if ctx.line and ctx.line.arrival is not None else None,
         unit=UnitOfTime.MINUTES,
         state_class=SensorStateClass.MEASUREMENT,
         icon="mdi:clock-outline",
@@ -159,7 +195,7 @@ ATTRIBUTE_SPECS: tuple[BusAttributeSpec, ...] = (
         label="Siguiente autobús",
         extractor=lambda ctx: (
             min(ctx.line.next_arrival, 45)
-            if ctx.line.next_arrival is not None
+            if ctx.line and ctx.line.next_arrival is not None
             else UNAVAILABLE_TEXT
         ),
         icon="mdi:bus-clock",
@@ -171,87 +207,35 @@ ATTRIBUTE_SPECS: tuple[BusAttributeSpec, ...] = (
         icon="mdi:timer-sand",
     ),
     BusAttributeSpec(
-        key="bus_distance",
-        label="Distancia bus",
-        extractor=_get_bus_distance,
-        unit=UnitOfLength.METERS,
-        state_class=SensorStateClass.MEASUREMENT,
-        icon="mdi:map-marker-distance",
-    ),
-    BusAttributeSpec(
-        key="distance",
-        label="Distancia línea",
-        extractor=_get_line_distance,
-        unit=UnitOfLength.METERS,
-        state_class=SensorStateClass.MEASUREMENT,
-        icon="mdi:ruler",
-    ),
-    BusAttributeSpec(
         key="bus_coordinates",
         label="Coordenadas bus",
         extractor=_get_coordinates,
         icon="mdi:bus-marker",
     ),
     BusAttributeSpec(
-        key="bus_id",
-        label="ID autobús",
-        extractor=_get_bus_id,
-        icon="mdi:identifier",
-    ),
-    BusAttributeSpec(
         key="destination",
         label="Destino",
-        extractor=lambda ctx: ctx.line.destination,
+        extractor=lambda ctx: ctx.line.destination if ctx.line else None,
         icon="mdi:arrow-right-bold",
     ),
-    BusAttributeSpec(
-        key="origin",
-        label="Origen",
-        extractor=lambda ctx: ctx.line.origin,
-        icon="mdi:arrow-left-bold",
-    ),
-    BusAttributeSpec(
-        key="stop_id",
-        label="ID parada",
-        extractor=lambda ctx: ctx.stop_id,
-        icon="mdi:bus-stop",
-    ),
-    BusAttributeSpec(
-        key="stop_name",
-        label="Nombre parada",
-        extractor=lambda ctx: ctx.stop.stop_name,
-        icon="mdi:sign-pole",
-    ),
-    BusAttributeSpec(
-        key="stop_address",
-        label="Dirección parada",
-        extractor=lambda ctx: ctx.stop.stop_address,
-        icon="mdi:map-marker",
-    ),
-)
-
-PLATFORM_SCHEMA = PLATFORM_SCHEMA.extend(
-    {
-        vol.Required(CONF_EMAIL): cv.string,
-        vol.Required(CONF_PASSWORD): cv.string,
-        vol.Required(CONF_STOP_ID): cv.positive_int,
-        vol.Optional(CONF_ICON, default=DEFAULT_ICON): cv.string,
-        vol.Optional(CONF_BUS_LINES, default=[]): vol.All(cv.ensure_list, [cv.string]),
-    }
 )
 
 
-class BusLineAttributeSensor(SensorEntity):
-    """Sensor representing one attribute of a (stop, line) device."""
+# --------------------------------------------------------------------------- #
+# Entidad
+# --------------------------------------------------------------------------- #
+class BusLineAttributeSensor(CoordinatorEntity[EMTCoordinator], SensorEntity):
+    """Sensor que representa un atributo del dispositivo (parada, línea)."""
 
     _attr_has_entity_name = False
 
     def __init__(self, ctx: StopLineContext, spec: BusAttributeSpec, default_icon: str) -> None:
-        """Initialize the attribute sensor."""
+        super().__init__(ctx.coordinator)
         self._ctx = ctx
         self._spec = spec
         self._attr_unique_id = f"{ctx.stop_id}_{ctx.line_number}_{spec.key}"
-        stop_label = ctx.stop.stop_name or f"Parada {ctx.stop_id}"
+        stop = ctx.stop
+        stop_label = (stop.stop_name if stop and stop.stop_name else None) or f"Parada {ctx.stop_id}"
         self._attr_name = f"{ctx.stop_id} - {stop_label} - {ctx.line_number} - {spec.label}"
         self._attr_native_unit_of_measurement = spec.unit
         self._attr_state_class = spec.state_class
@@ -259,7 +243,6 @@ class BusLineAttributeSensor(SensorEntity):
 
     @property
     def device_info(self) -> DeviceInfo:
-        """Attach this sensor to the device dedicated to (stop_id, line_number)."""
         return DeviceInfo(
             identifiers={(DOMAIN, self._ctx.device_id)},
             name=self._ctx.device_name,
@@ -269,28 +252,119 @@ class BusLineAttributeSensor(SensorEntity):
 
     @property
     def native_value(self) -> Any:
-        """Return the formatted attribute value."""
+        if self.coordinator.data is None:
+            return None
         return self._spec.extractor(self._ctx)
 
     @property
     def extra_state_attributes(self) -> dict[str, Any] | None:
-        """Expose latitude and longitude when available for map cards."""
-        coords = self._ctx.bus_lat_lon
-        if coords is None:
+        """Campos estáticos de la parada/línea + posición del bus (sin crear sensores extra)."""
+        stop = self._ctx.stop
+        line = self._ctx.line
+        if stop is None or line is None:
             return None
-        lat, lon = coords
-        return {
-            "latitude": lat,
-            "longitude": lon,
-            "line": self._ctx.line_number,
+
+        attrs: dict[str, Any] = {
             "stop_id": self._ctx.stop_id,
-            "bus_estimate": _get_bus_estimate(self._ctx),
-            "bus_distance_m": _get_bus_distance(self._ctx),
+            "stop_name": stop.stop_name,
+            "stop_address": stop.stop_address,
+            "line_number": self._ctx.line_number,
+            "destination": line.destination,
         }
 
-    async def async_update(self) -> None:
-        """Refresh shared stop data."""
-        await self._ctx.async_refresh()
+        coords = self._ctx.bus_lat_lon
+        if coords is not None:
+            lat, lon = coords
+            attrs["latitude"] = lat
+            attrs["longitude"] = lon
+
+        return attrs
+
+
+# --------------------------------------------------------------------------- #
+# Setup
+# --------------------------------------------------------------------------- #
+def _build_client(
+    config: dict[str, Any],
+    stop_id: int,
+    session: Any,
+    lines: list[str] | None,
+) -> EMTClient:
+    """Construye EMTClient PASANDO x_client_id y passkey (causa del error actual)."""
+    kwargs: dict[str, Any] = dict(
+        email=config[CONF_EMAIL],
+        password=config[CONF_PASSWORD],
+        stop_id=stop_id,
+        session=session,
+        lines=lines if lines else None,
+    )
+    x_client_id = config.get(CONF_X_CLIENT_ID)
+    passkey = config.get(CONF_PASSKEY)
+    if x_client_id and passkey:
+        try:
+            return EMTClient(x_client_id=x_client_id, passkey=passkey, **kwargs)
+        except TypeError:
+            _LOGGER.debug("EMTClient no acepta x_client_id/passkey; reintentando sin ellos")
+    return EMTClient(**kwargs)
+
+
+async def _async_setup_entities(
+    hass: HomeAssistant,
+    config: dict[str, Any],
+    add_entities: AddEntitiesCallback,
+) -> None:
+    """Lógica común para YAML y ConfigEntry (única definición, sin duplicados)."""
+    stop_id = int(config[CONF_STOP_ID])
+    lines = [str(l) for l in (config.get(CONF_BUS_LINES) or [])]
+    icon = config.get(CONF_ICON, DEFAULT_ICON)
+
+    session = async_get_clientsession(hass)
+    emt_client = _build_client(config, stop_id, session, lines)
+
+    # Carga inicial para conocer las líneas si el usuario no eligió ninguna
+    stop: Stop = await emt_client.get_stop_info()
+    if not lines:
+        lines = [line.line_number for line in stop.stop_lines]
+
+    coordinator = EMTCoordinator(hass, emt_client, stop_id, lines)
+    await coordinator.async_config_entry_first_refresh()
+
+    entities: list[BusLineAttributeSensor] = []
+    for line_number in lines:
+        line_obj = next(
+            (line for line in stop.stop_lines if line.line_number == line_number),
+            None,
+        )
+        if line_obj is None:
+            _LOGGER.error(
+                "Setup fallido: línea %s no sirve esta parada (ID %s)",
+                line_number,
+                stop_id,
+            )
+            continue
+
+        ctx = StopLineContext(
+            coordinator=coordinator,
+            stop_id=stop_id,
+            line_number=line_number,
+        )
+        for spec in ATTRIBUTE_SPECS:
+            entities.append(BusLineAttributeSensor(ctx=ctx, spec=spec, default_icon=icon))
+
+    add_entities(entities)
+
+
+PLATFORM_SCHEMA = PLATFORM_SCHEMA.extend(
+    {
+        vol.Required(CONF_EMAIL): cv.string,
+        vol.Required(CONF_PASSWORD): cv.string,
+        vol.Required(CONF_STOP_ID): cv.positive_int,
+        vol.Optional(CONF_X_CLIENT_ID): cv.string,
+        vol.Optional(CONF_PASSKEY): cv.string,
+        vol.Optional(CONF_ICON, default=DEFAULT_ICON): cv.string,
+        vol.Optional(CONF_BUS_LINES, default=[]): vol.All(cv.ensure_list, [cv.string]),
+    }
+)
 
 
 async def async_setup_platform(
@@ -299,180 +373,15 @@ async def async_setup_platform(
     add_entities: AddEntitiesCallback,
     discovery_info: DiscoveryInfoType | None = None,
 ) -> None:
-    """Set up EMT Madrid devices per (stop, line) and attribute sensors per device."""
-    email = config[CONF_EMAIL]
-    password = config[CONF_PASSWORD]
-    stop_id = config[CONF_STOP_ID]
-    lines = config[CONF_BUS_LINES]
-    icon = config[CONF_ICON]
-
-    session = async_get_clientsession(hass)
-
-    try:
-        emt_client = EMTClient(
-            email=email,
-            password=password,
-            stop_id=stop_id,
-            session=session,
-            lines=lines if lines else None,
-        )
-
-        stop: Stop = await emt_client.get_stop_info()
-
-        if not lines:
-            lines = [line.line_number for line in stop.stop_lines]
-
-        entities: list[BusLineAttributeSensor] = []
-
-        for line_number in lines:
-            line_obj = next(
-                (line for line in stop.stop_lines if line.line_number == line_number),
-                None,
-            )
-            if line_obj is None:
-                _LOGGER.error(
-                    "Sensor setup failed. Line %s not serviced at this stop (Stop ID: %s)",
-                    line_number,
-                    stop_id,
-                )
-                continue
-
-            ctx = StopLineContext(
-                emt_client=emt_client,
-                stop=stop,
-                line=line_obj,
-                stop_id=stop_id,
-                line_number=line_number,
-            )
-
-            for spec in ATTRIBUTE_SPECS:
-                entities.append(BusLineAttributeSensor(ctx=ctx, spec=spec, default_icon=icon))
-
-        add_entities(entities)
-
-    except Exception as e:
-        _LOGGER.error("Error setting up EMT Madrid sensor: %s", e)
-        raise
-
-async def _async_setup_entities(
-    hass: HomeAssistant,
-    config: dict[str, Any],
-    add_entities: AddEntitiesCallback,
-) -> None:
-    """Shared setup logic for both YAML platform and ConfigEntry."""
-    email = config[CONF_EMAIL]
-    password = config[CONF_PASSWORD]
-    stop_id = int(config[CONF_STOP_ID])
-    lines = list(config.get(CONF_BUS_LINES) or [])
-    icon = config.get(CONF_ICON, DEFAULT_ICON)
-
-    session = async_get_clientsession(hass)
-
-    emt_client = EMTClient(
-        email=email,
-        password=password,
-        stop_id=stop_id,
-        session=session,
-        lines=lines if lines else None,
-    )
-
-    stop: Stop = await emt_client.get_stop_info()
-
-    if not lines:
-        lines = [line.line_number for line in stop.stop_lines]
-
-    entities: list[BusLineAttributeSensor] = []
-
-    for line_number in lines:
-        line_obj = next(
-            (line for line in stop.stop_lines if line.line_number == line_number),
-            None,
-        )
-        if line_obj is None:
-            _LOGGER.error(
-                "Sensor setup failed. Line %s not serviced at this stop (Stop ID: %s)",
-                line_number,
-                stop_id,
-            )
-            continue
-
-        ctx = StopLineContext(
-            emt_client=emt_client,
-            stop=stop,
-            line=line_obj,
-            stop_id=stop_id,
-            line_number=line_number,
-        )
-
-        for spec in ATTRIBUTE_SPECS:
-            entities.append(BusLineAttributeSensor(ctx=ctx, spec=spec, default_icon=icon))
-
-    add_entities(entities)
-
-from homeassistant import config_entries
-
-
-async def _async_setup_entities(
-    hass: HomeAssistant,
-    config: dict[str, Any],
-    add_entities: AddEntitiesCallback,
-) -> None:
-    """Shared setup logic for both YAML platform and ConfigEntry."""
-    email = config[CONF_EMAIL]
-    password = config[CONF_PASSWORD]
-    stop_id = int(config[CONF_STOP_ID])
-    lines = list(config.get(CONF_BUS_LINES) or [])
-    icon = config.get(CONF_ICON, DEFAULT_ICON)
-
-    session = async_get_clientsession(hass)
-
-    emt_client = EMTClient(
-        email=email,
-        password=password,
-        stop_id=stop_id,
-        session=session,
-        lines=lines if lines else None,
-    )
-
-    stop: Stop = await emt_client.get_stop_info()
-
-    if not lines:
-        lines = [line.line_number for line in stop.stop_lines]
-
-    entities: list[BusLineAttributeSensor] = []
-
-    for line_number in lines:
-        line_obj = next(
-            (line for line in stop.stop_lines if line.line_number == line_number),
-            None,
-        )
-        if line_obj is None:
-            _LOGGER.error(
-                "Sensor setup failed. Line %s not serviced at this stop (Stop ID: %s)",
-                line_number,
-                stop_id,
-            )
-            continue
-
-        ctx = StopLineContext(
-            emt_client=emt_client,
-            stop=stop,
-            line=line_obj,
-            stop_id=stop_id,
-            line_number=line_number,
-        )
-
-        for spec in ATTRIBUTE_SPECS:
-            entities.append(BusLineAttributeSensor(ctx=ctx, spec=spec, default_icon=icon))
-
-    add_entities(entities)
+    """Setup por YAML."""
+    await _async_setup_entities(hass, config, add_entities)
 
 
 async def async_setup_entry(
     hass: HomeAssistant,
-    entry: config_entries.ConfigEntry,
+    entry: Any,
     add_entities: AddEntitiesCallback,
 ) -> None:
-    """Set up EMT Madrid sensors from a UI config entry."""
+    """Setup desde la UI (ConfigEntry)."""
     merged = {**entry.data, **entry.options}
     await _async_setup_entities(hass, merged, add_entities)
