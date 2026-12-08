@@ -4,7 +4,7 @@
   "documentation": "https://github.com/joseangelperezgarcia/emt_madrid/",
   "issue_tracker": "https://github.com/joseangelperezgarcia/emt_madrid/issues",
   "codeowners": ["@FerMartV"],
-  "version": "3.0.0",
+  "version": "3.1.0",
   "requirements": ["emt-madrid>=1.1.1"],
   "config_flow": true
 }
